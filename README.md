@@ -95,10 +95,8 @@ The packaged job templates are available under `examples/jobs/`:
   [Spec B](examples/jobs/spec-b-word-count.flinkjob.json) for a watched raw-text word count,
   and Specs C–H for windows, Top-N, and deduplication. Use **Flink: New Job** → **From template**
   to load a starter spec.
-- To feed Spec B, run `npm run producer:files`; the development-only tool writes sample lines into
-  `flink-data/input`, shared with the Docker Flink services.
-- To feed event-time examples, run `npm run produce:events -- flink-data/input`. This development
-  tool writes one atomic JSON event file per second with second-precision ISO-8601 timestamps.
+- All templates read from `/opt/flink/data/input`. See [Test data](#test-data) to feed them and
+  [Checking job output](#checking-job-output) to see their results.
 
 On Flink 1.20, both `keep: first` and `keep: last` deduplication plans are classified as updating
 changelogs, so they cannot be written to a filesystem sink under the append-only rule. HOP slide
@@ -122,6 +120,55 @@ Inference reads at most 200 lines or 64 KB, whichever comes first. Review and ed
 fields before applying them; inference never sends sample contents to Flink and never applies
 suggestions automatically. A single inferred `TIMESTAMP(3)` field may be suggested as event time,
 but that choice also requires explicit user confirmation.
+
+### Test data
+
+The Compose stack mounts the local `flink-data` folder at `/opt/flink/data` in the JobManager,
+TaskManager, and SQL Gateway containers, so a file in `flink-data/input` is visible to Flink as
+`/opt/flink/data/input/...`. Two development-only producers write sample files there:
+
+| Command | Writes | Feeds |
+| --- | --- | --- |
+| `npm run produce:events -- flink-data/input` | One JSON event per file, every second | Specs A and C–H |
+| `npm run producer:files` | One line of random words per file, every second | Spec B |
+
+Events have this shape, which matches a source schema of `user STRING`, `amount DOUBLE`,
+`event_time TIMESTAMP(3)`:
+
+```json
+{"user":"carol","amount":42.17,"event_time":"2026-12-05T10:00:00"}
+```
+
+- Set the source's timestamp format to **ISO-8601**, as the templates do; the producer does not
+  write the default SQL format (`2026-12-05 10:00:00.000`).
+- Run one producer at a time, or clear `flink-data/input` when switching. A JSON source fails on
+  the first plain-text word file it reads; Flink then keeps restarting the job, and **Preview**
+  times out with 0 rows. The job's **Exceptions** view shows `Failed to deserialize JSON`. Move
+  stray files out, for example
+  `mkdir -p flink-data/words && mv flink-data/input/words-*.txt flink-data/words/`,
+  or turn on **Ignore parse errors** on the source.
+- To use your own data, put JSON Lines or header-less CSV files (columns in schema order) in
+  `flink-data/input`. For a watched source, add new files rather than appending to files Flink has
+  already read.
+
+### Checking job output
+
+- **Print sink:** rows go to the TaskManager's standard output. The official Flink image sends that
+  to the container console rather than a `.out` file, so the TaskManager **Stdout** log in the tree
+  stays empty. Read it with:
+
+  ```sh
+  docker compose logs -f taskmanager | grep -E '[+-][IUD]\['
+  ```
+
+  Each row is prefixed with its change kind: `+I` insert, `-U`/`+U` update, `-D` delete. Window
+  results appear once the watermark passes the window end plus the allowed delay, not continuously.
+- **Filesystem sink:** point it at a folder under `/opt/flink/data`, for example
+  `/opt/flink/data/output`, and read the files in `flink-data/output`. Files are finalized on each
+  checkpoint (every 10 s in the Compose stack); until then they are hidden in-progress files.
+- **In the extension:** open the job from the tree. The vertices table shows records moving
+  through each step, and **Exceptions** should stay empty. The last vertex's records out stays at 0
+  because a sink passes nothing on.
 
 See [docs/manual-qa.md](docs/manual-qa.md) for end-to-end checks covering SQL, templates, preview,
 inference, read-only profiles, and packaging.

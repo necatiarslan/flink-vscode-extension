@@ -15,15 +15,13 @@ import {
 import { ClusterProfile, SqlGatewayOperationStatus, SqlGatewayStatementResult } from './types';
 
 export class SqlRunController {
-    private readonly output = vscode.window.createOutputChannel('Flink');
-
     constructor(
         context: vscode.ExtensionContext,
-        private readonly store: ClusterStore
+        private readonly store: ClusterStore,
+        private readonly output: vscode.OutputChannel
     ) {
         context.subscriptions.push(
-            this.output,
-            vscode.commands.registerCommand('ApacheFlink.runSql', (editor?: vscode.TextEditor) => this.runSql(editor)),
+            vscode.commands.registerCommand('ApacheFlink.runSql', (resource?: unknown) => this.runSql(resource)),
             vscode.commands.registerCommand(
                 'ApacheFlink.openSqlJob',
                 (profileId: unknown, jobId: unknown) => this.openJob(profileId, jobId)
@@ -31,8 +29,12 @@ export class SqlRunController {
         );
     }
 
-    private async runSql(editorArgument?: vscode.TextEditor): Promise<void> {
-        const editor = editorArgument ?? vscode.window.activeTextEditor;
+    private async runSql(resource?: unknown): Promise<void> {
+        // Editor title/context menus pass the resource Uri; the Command Palette passes nothing.
+        const editor = resource instanceof vscode.Uri
+            ? [vscode.window.activeTextEditor, ...vscode.window.visibleTextEditors].find(item => item?.document.uri.toString() === resource.toString())
+                ?? await vscode.window.showTextDocument(resource)
+            : vscode.window.activeTextEditor;
         if (!editor || extname(editor.document.fileName).toLowerCase() !== '.sql') {
             await vscode.window.showWarningMessage('Open a .sql file to run SQL.');
             return;
@@ -191,8 +193,14 @@ export class SqlRunController {
         if (kind === 'insert') {
             return this.confirm(`Run this INSERT statement?\n\n${preview(statement)}`, 'Run INSERT');
         }
-        if (normalized === 'DROP' || normalized === 'ALTER') {
+        if (['DROP', 'ALTER', 'TRUNCATE', 'DELETE', 'UPDATE'].includes(normalized)) {
             return this.confirm(`Run this ${normalized} statement?\n\n${preview(statement)}`, `Run ${normalized}`);
+        }
+        if (normalized === 'EXECUTE' || normalized === 'BEGIN') {
+            return this.confirm(
+                `Run this statement? It may submit a Flink job.\n\n${preview(statement)}`,
+                'Run Statement'
+            );
         }
         return true;
     }

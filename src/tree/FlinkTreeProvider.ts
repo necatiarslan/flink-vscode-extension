@@ -92,19 +92,19 @@ export class FlinkTreeProvider implements vscode.TreeDataProvider<FlinkTreeNode>
         context.subscriptions.push(this.changes);
         context.subscriptions.push(
             vscode.commands.registerCommand('ApacheFlink.AddCluster', () => this.addCluster()),
-            vscode.commands.registerCommand('ApacheFlink.EditCluster', (node: FlinkTreeNode) => this.editCluster(node)),
-            vscode.commands.registerCommand('ApacheFlink.RemoveCluster', (node: FlinkTreeNode) => this.removeCluster(node)),
-            vscode.commands.registerCommand('ApacheFlink.TestConnection', (node: FlinkTreeNode) => this.testConnection(node)),
+            vscode.commands.registerCommand('ApacheFlink.EditCluster', (node?: FlinkTreeNode) => this.editCluster(node)),
+            vscode.commands.registerCommand('ApacheFlink.RemoveCluster', (node?: FlinkTreeNode) => this.removeCluster(node)),
+            vscode.commands.registerCommand('ApacheFlink.TestConnection', (node?: FlinkTreeNode) => this.testConnection(node)),
             vscode.commands.registerCommand('ApacheFlink.Refresh', () => this.refresh()),
             vscode.commands.registerCommand('ApacheFlink.OpenResource', (node: FlinkTreeNode) => this.openResource(node)),
             vscode.commands.registerCommand('ApacheFlink.RunOperation', (node: FlinkTreeNode) => this.runOperation(node)),
             vscode.commands.registerCommand(
                 'ApacheFlink.CancelJob#sideBar',
-                (node: FlinkTreeNode) => this.cancelJobFromNode(node)
+                (node?: FlinkTreeNode) => this.cancelJobFromNode(node)
             ),
             vscode.commands.registerCommand(
                 'ApacheFlink.UploadJar#sideBar',
-                (node: FlinkTreeNode) => this.uploadJarFromNode(node)
+                (node?: FlinkTreeNode) => this.uploadJarFromNode(node)
             )
         );
     }
@@ -136,7 +136,7 @@ export class FlinkTreeProvider implements vscode.TreeDataProvider<FlinkTreeNode>
     }
 
     private async getNodeChildren(node: FlinkTreeNode): Promise<FlinkTreeNode[]> {
-        const profile = node.profile;
+        const profile = node?.profile;
         if (!profile) {
             return [];
         }
@@ -518,8 +518,8 @@ export class FlinkTreeProvider implements vscode.TreeDataProvider<FlinkTreeNode>
         return nodes.length ? nodes : [this.messageNode('No uploaded JARs')];
     }
 
-    private async uploadJarFromNode(node: FlinkTreeNode): Promise<void> {
-        if (!node.profile) {
+    private async uploadJarFromNode(node?: FlinkTreeNode): Promise<void> {
+        if (!node?.profile) {
             return;
         }
         const operationNode = this.operationNode('Upload JAR', node.profile, { type: 'uploadJar' });
@@ -609,7 +609,7 @@ export class FlinkTreeProvider implements vscode.TreeDataProvider<FlinkTreeNode>
     }
 
     private async openResource(node: FlinkTreeNode): Promise<void> {
-        const profile = node.profile;
+        const profile = node?.profile;
         const resource = node.resource;
         if (!profile || !resource) {
             return;
@@ -627,12 +627,18 @@ export class FlinkTreeProvider implements vscode.TreeDataProvider<FlinkTreeNode>
             }
             if (resource.kind === 'clusterOverview') {
                 const client = new FlinkClient(profile);
-                const [overview, config, jobManagerConfig, metrics] = await Promise.all([
+                const [overview, config, jobManagerConfig, metricNames] = await Promise.all([
                     client.get<unknown>('/overview'),
                     client.get<unknown>('/config'),
                     client.get<unknown>('/jobmanager/config'),
-                    client.get<unknown>('/jobmanager/metrics')
+                    client.get<FlinkMetric[]>('/jobmanager/metrics')
                 ]);
+                // The list endpoint returns names only; ask for the values explicitly.
+                const ids = Array.isArray(metricNames) ? metricNames.map(metric => metric.id).filter(Boolean) : [];
+                const metrics = ids.length
+                    ? await client.get<FlinkMetric[]>(`/jobmanager/metrics?${new URLSearchParams({ get: ids.join(',') })}`)
+                        .catch(() => metricNames)
+                    : metricNames;
                 await FlinkDetailPanel.open(profile.id, 'overview', resource.title, 'overview', {
                     overview,
                     config,
@@ -642,7 +648,7 @@ export class FlinkTreeProvider implements vscode.TreeDataProvider<FlinkTreeNode>
                 return;
             }
             if (resource.kind === 'metrics') {
-                await this.openMetrics(profile, resource.path);
+                await this.openMetrics(profile, resource.path, resource.title);
                 return;
             }
             if (!resource.path) {
@@ -666,13 +672,13 @@ export class FlinkTreeProvider implements vscode.TreeDataProvider<FlinkTreeNode>
         }
     }
 
-    private async openMetrics(profile: ClusterProfile, path: string): Promise<void> {
+    private async openMetrics(profile: ClusterProfile, path: string, title: string): Promise<void> {
         const metrics = await new FlinkClient(profile).get<FlinkMetric[]>(path);
         if (!metrics.length) {
             await vscode.window.showInformationMessage('No metrics are available for this resource.');
             return;
         }
-        MetricChartPanel.open(profile.id, new FlinkClient(profile), path, metrics);
+        MetricChartPanel.open(profile.id, new FlinkClient(profile), path, metrics, `${profile.name} · ${title}`);
     }
 
     private async openLog(profile: ClusterProfile, resource: Resource, data: unknown): Promise<void> {
@@ -730,9 +736,10 @@ export class FlinkTreeProvider implements vscode.TreeDataProvider<FlinkTreeNode>
         }
     }
 
-    private async cancelJobFromNode(node: FlinkTreeNode): Promise<void> {
+    private async cancelJobFromNode(node?: FlinkTreeNode): Promise<void> {
         if (
-            node.nodeType !== 'job'
+            !node
+            || node.nodeType !== 'job'
             || !node.jobId
             || !node.profile
             || !this.isJobRunning(node.description)
@@ -798,7 +805,7 @@ export class FlinkTreeProvider implements vscode.TreeDataProvider<FlinkTreeNode>
                 await this.disposeSavepoint(client, profile, operation.path);
                 return;
             case 'updateResourceRequirements':
-                await this.updateResourceRequirements(client, operation.jobId, operation.jobName);
+                await this.updateResourceRequirements(client, profile.id, operation.jobId, operation.jobName);
                 return;
             case 'rescaleDetails':
                 await this.openRescaleDetails(client, profile.id, operation.jobId, operation.jobName);
@@ -826,7 +833,23 @@ export class FlinkTreeProvider implements vscode.TreeDataProvider<FlinkTreeNode>
         if (destination === undefined) {
             return;
         }
-        const label = operation.stop ? 'Stop job with savepoint' : 'Trigger savepoint';
+        let drain = false;
+        if (operation.stop) {
+            const drainChoice = await vscode.window.showQuickPick(
+                [
+                    { label: 'Stop without draining', description: 'Keep pending timers and windows in the savepoint (recommended for restarts)', drain: false },
+                    { label: 'Stop and drain', description: 'Emit MAX_WATERMARK first: fires all event-time timers and closes open windows', drain: true }
+                ],
+                { placeHolder: 'Drain the job before stopping?' }
+            );
+            if (!drainChoice) {
+                return;
+            }
+            drain = drainChoice.drain;
+        }
+        const label = operation.stop
+            ? `Stop job${drain ? ' (draining)' : ''} with savepoint`
+            : 'Trigger savepoint';
         if (!await this.confirm(`${label} for "${operation.jobName}"?`, 'Continue', operation.stop ?? false)) {
             return;
         }
@@ -834,7 +857,7 @@ export class FlinkTreeProvider implements vscode.TreeDataProvider<FlinkTreeNode>
         const jobPath = `/jobs/${encodeURIComponent(operation.jobId)}`;
         const triggerId = randomUUID();
         const requestBody: Record<string, unknown> = operation.stop
-            ? { triggerId, drain: true }
+            ? { triggerId, drain }
             : { triggerId, 'cancel-job': false };
         if (destination.trim()) {
             requestBody[operation.stop ? 'targetDirectory' : 'target-directory'] = destination.trim();
@@ -1115,6 +1138,7 @@ export class FlinkTreeProvider implements vscode.TreeDataProvider<FlinkTreeNode>
 
     private async updateResourceRequirements(
         client: FlinkClient,
+        profileId: string,
         jobId: string,
         jobName: string
     ): Promise<void> {
@@ -1137,7 +1161,7 @@ export class FlinkTreeProvider implements vscode.TreeDataProvider<FlinkTreeNode>
         await client.put(`/jobs/${encodeURIComponent(jobId)}/resource-requirements`, body);
         const result = await client.get<unknown>(`/jobs/${encodeURIComponent(jobId)}/resource-requirements`);
         await FlinkDetailPanel.open(
-            jobId,
+            profileId,
             `resource-requirements:${jobId}`,
             `Resource Requirements: ${jobName}`,
             'details',
@@ -1318,8 +1342,8 @@ export class FlinkTreeProvider implements vscode.TreeDataProvider<FlinkTreeNode>
         }
     }
 
-    private async editCluster(node: FlinkTreeNode): Promise<void> {
-        const profile = node.profile;
+    private async editCluster(node?: FlinkTreeNode): Promise<void> {
+        const profile = node?.profile;
         if (!profile) {
             return;
         }
@@ -1360,8 +1384,8 @@ export class FlinkTreeProvider implements vscode.TreeDataProvider<FlinkTreeNode>
         }
     }
 
-    private async removeCluster(node: FlinkTreeNode): Promise<void> {
-        const profile = node.profile;
+    private async removeCluster(node?: FlinkTreeNode): Promise<void> {
+        const profile = node?.profile;
         if (!profile || !await this.confirm(`Remove cluster "${profile.name}"?`, 'Remove', true)) {
             return;
         }
@@ -1373,8 +1397,8 @@ export class FlinkTreeProvider implements vscode.TreeDataProvider<FlinkTreeNode>
         }
     }
 
-    private async testConnection(node: FlinkTreeNode): Promise<void> {
-        const profile = node.profile;
+    private async testConnection(node?: FlinkTreeNode): Promise<void> {
+        const profile = node?.profile;
         if (!profile) {
             return;
         }
@@ -1556,7 +1580,7 @@ export class FlinkTreeProvider implements vscode.TreeDataProvider<FlinkTreeNode>
     }
 
     private requireProfile(node: FlinkTreeNode): ClusterProfile {
-        if (!node.profile) {
+        if (!node?.profile) {
             throw new Error('Cluster profile not found.');
         }
         return node.profile;

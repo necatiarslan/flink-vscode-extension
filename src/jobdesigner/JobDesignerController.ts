@@ -36,15 +36,13 @@ const TEMPLATE_FILES = [
 ];
 
 export class JobDesignerController {
-    private readonly output = vscode.window.createOutputChannel('Flink');
-
     constructor(
         private readonly context: vscode.ExtensionContext,
         private readonly store: ClusterStore,
+        private readonly output: vscode.OutputChannel,
         private readonly refreshTree: () => void
     ) {
         context.subscriptions.push(
-            this.output,
             vscode.commands.registerCommand('ApacheFlink.newJob', (node?: FlinkTreeNode) => this.newJob(node)),
             vscode.commands.registerCommand('ApacheFlink.openJobSpec', (uri?: vscode.Uri) => this.openJobSpec(uri))
         );
@@ -144,7 +142,7 @@ export class JobDesignerController {
             }
             state.preview?.abort();
         });
-        designer.showInitialState(initialSpec, profile.readOnly ?? false);
+        designer.showInitialState(initialSpec, profile.readOnly ?? false, profile.name);
     }
 
     private async handleMessage(
@@ -156,7 +154,7 @@ export class JobDesignerController {
         switch (message.type) {
             case 'ready':
                 if (isJobSpec(state.spec)) {
-                    panel.showInitialState(state.spec, profile.readOnly ?? false);
+                    panel.showInitialState(state.spec, profile.readOnly ?? false, profile.name);
                 }
                 await this.updateSpec(panel, profile, state, state.spec);
                 return;
@@ -701,7 +699,7 @@ export class JobDesignerController {
                 return;
             }
             state.spec = spec;
-            panel.showInitialState(spec, profile.readOnly ?? false);
+            panel.showInitialState(spec, profile.readOnly ?? false, profile.name);
             await this.updateSpec(panel, profile, state, spec);
         } catch (error) {
             await vscode.window.showErrorMessage(`Could not load job spec: ${errorText(error)}`);

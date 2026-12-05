@@ -1,4 +1,5 @@
 import { FlinkApiError, FlinkClient } from './FlinkClient';
+import { classifyStatement } from './sqlStatements';
 import {
     ClusterProfile,
     SqlGatewayCloseSessionResponse,
@@ -134,6 +135,10 @@ export class SqlGatewayClient {
             throw new RangeError('executionTimeout must be a non-negative integer number of seconds.');
         }
         const startedAt = Date.now();
+        // INSERT and EXECUTE/statement-set statements submit a job; their result rows only carry the job ID,
+        // so the row limit must never cancel them.
+        const kind = classifyStatement(statement);
+        const submitsJob = kind === 'insert' || kind === 'other';
         const executeOptions: SqlGatewayExecuteStatementOptions = {};
         if (options.executionConfig !== undefined) {
             executeOptions.executionConfig = options.executionConfig;
@@ -207,6 +212,15 @@ export class SqlGatewayClient {
                         continue;
                     }
 
+                    if (submitsJob) {
+                        rows.push(...pageRows);
+                        if (page.resultType === 'EOS') {
+                            break;
+                        }
+                        token = nextToken(page.nextResultUri, token, false);
+                        continue;
+                    }
+
                     const remainingRows = maxRows - rows.length;
                     rows.push(...pageRows.slice(0, remainingRows));
                     const reachedLimit = rows.length >= maxRows;
@@ -227,7 +241,12 @@ export class SqlGatewayClient {
             }
         } finally {
             if (session.sessionHandle === operationSessionHandle) {
-                await this.closeOperation(session.sessionHandle, operation.operationHandle);
+                try {
+                    await this.closeOperation(session.sessionHandle, operation.operationHandle);
+                } catch {
+                    // Best effort: closing the session releases the operation anyway, and a failure here
+                    // must not hide the statement's own error or discard the rows already fetched.
+                }
             }
         }
 

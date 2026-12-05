@@ -62,7 +62,7 @@ interface InferenceResult {
 }
 
 type HostMessage =
-    | { type: 'initialize'; spec: JobSpec; readOnly: boolean }
+    | { type: 'initialize'; spec: JobSpec; readOnly: boolean; clusterName?: string }
     | {
         type: 'update';
         issues: ValidationIssue[];
@@ -122,7 +122,9 @@ let inferenceFieldsJson = '';
 let inferenceError = '';
 let inferenceApplied = false;
 let inferenceTimestampFormat: 'SQL' | 'ISO-8601' | undefined;
-let activeBuilderTab = 'source';
+let activeStage: StageKey = 'source';
+let inspectorTab: 'schema' | 'preview' | 'sql' = 'schema';
+let clusterName = '';
 
 window.addEventListener('message', event => {
     const message = event.data as HostMessage;
@@ -130,6 +132,7 @@ window.addEventListener('message', event => {
         case 'initialize':
             spec = message.spec;
             readOnly = message.readOnly;
+            clusterName = message.clusterName ?? '';
             break;
         case 'update':
             issues = message.issues;
@@ -150,7 +153,7 @@ window.addEventListener('message', event => {
             previewResult = undefined;
             previewWarning = '';
             showFinalState = false;
-            activeBuilderTab = 'preview';
+            inspectorTab = 'preview';
             break;
         case 'previewFinished':
             previewRunning = false;
@@ -182,249 +185,639 @@ window.addEventListener('message', event => {
 });
 post({ type: 'ready' });
 
+const STEP_TYPES = ['filter', 'select', 'parse', 'aggregate', 'windowAggregate', 'topN', 'deduplicate'];
+
+const OPTION_LABELS: Record<string, string> = {
+    filter: 'Filter',
+    select: 'Select columns',
+    parse: 'Parse',
+    aggregate: 'Aggregate',
+    windowAggregate: 'Window aggregate',
+    topN: 'Top-N',
+    deduplicate: 'Deduplicate',
+    datagen: 'Data generator',
+    filesystem: 'Filesystem',
+    print: 'Print (TaskManager logs)',
+    blackhole: 'Blackhole (discard rows)',
+    none: 'None',
+    processingTime: 'Processing time',
+    eventTime: 'Event time',
+    tumble: 'Tumble',
+    hop: 'Hop (sliding)',
+    cumulate: 'Cumulate',
+    session: 'Session',
+    jsonValue: 'Extract JSON fields',
+    splitToRows: 'Split into rows',
+    all: 'All conditions match',
+    any: 'Any condition matches',
+    first: 'First row',
+    last: 'Last row',
+    raw: 'Raw text',
+    json: 'JSON',
+    csv: 'CSV'
+};
+
+type StageKey = 'source' | 'sink' | 'settings' | `step:${number}`;
+
+interface StageInfo {
+    key: StageKey;
+    number: string;
+    title: string;
+    summary: string;
+    metadata?: PipelineMetadata;
+    columnCount?: number;
+}
+
 function render(): void {
     if (!spec || !root) {
         return;
     }
-    root.replaceChildren();
-    const builder = element('section', 'builder');
-    builder.append(builderTabs());
-    if (activeBuilderTab === 'source' || activeBuilderTab.startsWith('step:')) {
-        builder.append(addStepControl());
+    if (!stageKeys().includes(activeStage)) {
+        activeStage = 'source';
     }
-    builder.append(builderTabPanel());
-    root.append(builder);
+    const focusKey = document.activeElement instanceof HTMLElement
+        ? document.activeElement.dataset['focusKey']
+        : undefined;
+    root.replaceChildren(topBar(), ...banners(), workspace());
+    if (focusKey) {
+        root.querySelector<HTMLElement>(`[data-focus-key="${focusKey}"]`)?.focus();
+    }
 }
 
-function builderTabs(): HTMLElement {
-    const tabs = [
-        { key: 'source', label: '1 · Source' },
-        ...spec.steps.map((step, index) => ({
-            key: `step:${index}`,
-            label: `${index + 2} · ${stepTypeLabel(step['type'])}`
-        })),
-        { key: 'sink', label: `${spec.steps.length + 2} · Sink` },
-        { key: 'run', label: `${spec.steps.length + 3} · Run` },
-        { key: 'sql', label: 'Generated SQL' },
-        { key: 'schema', label: 'Schema at this point' },
-        { key: 'preview', label: 'Preview results' }
-    ];
-    if (!tabs.some(tab => tab.key === activeBuilderTab)) {
-        activeBuilderTab = 'source';
-    }
+function stageKeys(): StageKey[] {
+    return ['source', ...spec.steps.map((_, index) => `step:${index}` as StageKey), 'sink', 'settings'];
+}
 
-    const tabList = element('div', 'builder-tabs');
-    tabList.setAttribute('role', 'tablist');
-    tabList.setAttribute('aria-label', 'Job designer sections');
-    for (const [index, tab] of tabs.entries()) {
-        const control = element('button', 'builder-tab');
-        control.type = 'button';
-        control.id = tabId(tab.key);
-        control.setAttribute('role', 'tab');
-        control.setAttribute('aria-controls', 'job-stage-panel');
-        control.setAttribute('aria-selected', String(tab.key === activeBuilderTab));
-        control.tabIndex = tab.key === activeBuilderTab ? 0 : -1;
-        control.textContent = tab.label;
-        control.addEventListener('click', () => {
-            activeBuilderTab = tab.key;
+function errorCount(): number {
+    return issues.filter(item => item.severity === 'error').length;
+}
+
+function topBar(): HTMLElement {
+    const bar = element('header', 'topbar');
+    const identity = element('div', 'identity');
+    const name = textInput(spec.name, value => {
+        spec.name = value;
+        changed();
+    }, 'job_name');
+    name.classList.add('job-name');
+    name.setAttribute('aria-label', 'Job name');
+    const nameIssues = issues.filter(item => item.path === 'name');
+    if (nameIssues.length) {
+        name.classList.add('invalid');
+        name.title = nameIssues.map(item => item.message).join(' ');
+    }
+    const meta = element('div', 'identity-meta');
+    meta.append(statusPill());
+    if (clusterName) {
+        meta.append(textSpan(clusterName, 'muted cluster-name'));
+    }
+    if (readOnly) {
+        meta.append(textSpan('Read-only', 'badge badge-warning'));
+    }
+    identity.append(name, meta);
+
+    const errors = errorCount();
+    const submit = button('Submit job', () => post({ type: 'submit', spec }), readOnly || errors > 0, 'primary');
+    submit.title = readOnly
+        ? 'This cluster profile is read-only.'
+        : errors
+            ? `Fix ${errors} error${errors === 1 ? '' : 's'} before submitting.`
+            : 'Create the tables and submit the INSERT job to Flink.';
+    const validate = button('Validate', () => post({ type: 'validate', spec }), readOnly || errors > 0);
+    validate.title = readOnly
+        ? 'Gateway validation needs temporary DDL, which read-only profiles do not allow.'
+        : 'Run EXPLAIN on the SQL Gateway without submitting a job.';
+    const toolbar = element('div', 'toolbar');
+    toolbar.append(
+        button('Load…', () => post({ type: 'load' }), false, 'ghost'),
+        button('Save…', () => post({ type: 'save', spec }), false, 'ghost'),
+        button('Copy SQL', () => post({ type: 'copySql', spec }), errors > 0, 'ghost'),
+        element('span', 'toolbar-divider'),
+        validate,
+        submit
+    );
+    bar.append(identity, toolbar);
+    return bar;
+}
+
+function statusPill(): HTMLElement {
+    const errors = errorCount();
+    const warnings = issues.length - errors;
+    if (errors) {
+        return textSpan(`${errors} error${errors === 1 ? '' : 's'}`, 'pill pill-error');
+    }
+    if (warnings) {
+        return textSpan(`${warnings} warning${warnings === 1 ? '' : 's'}`, 'pill pill-warning');
+    }
+    return textSpan('Ready', 'pill pill-ok');
+}
+
+function banners(): HTMLElement[] {
+    const result: HTMLElement[] = [];
+    if (resultMessage) {
+        const tone = resultJobId || /succeeded/i.test(resultMessage)
+            ? 'success'
+            : /cancelled/i.test(resultMessage) ? 'info' : 'error';
+        const banner = element('div', `banner banner-${tone}`);
+        banner.setAttribute('role', tone === 'error' ? 'alert' : 'status');
+        const text = element('pre', 'banner-text');
+        text.textContent = resultMessage;
+        const actions = element('div', 'banner-actions');
+        if (resultJobId) {
+            const jobId = resultJobId;
+            actions.append(button('Open job', () => post({ type: 'openJob', jobID: jobId }), false, 'primary'));
+        }
+        const dismiss = button('✕', () => {
+            resultMessage = '';
+            resultJobId = undefined;
+            render();
+        }, false, 'icon');
+        dismiss.setAttribute('aria-label', 'Dismiss message');
+        actions.append(dismiss);
+        banner.append(text, actions);
+        result.push(banner);
+    }
+    const general = issues.filter(item => item.path !== 'name' && stageForPath(item.path) === undefined);
+    if (general.length) {
+        const banner = element('div', 'banner banner-error');
+        const list = element('ul', 'issue-list');
+        for (const item of general) {
+            const entry = element('li', item.severity);
+            entry.textContent = item.path === '$' ? item.message : `${item.path}: ${item.message}`;
+            list.append(entry);
+        }
+        banner.append(list);
+        result.push(banner);
+    }
+    return result;
+}
+
+function stageForPath(path: string): StageKey | undefined {
+    if (path === 'source' || path.startsWith('source.')) {
+        return 'source';
+    }
+    if (path === 'sink' || path.startsWith('sink.')) {
+        return 'sink';
+    }
+    if (path === 'settings' || path.startsWith('settings.')) {
+        return 'settings';
+    }
+    const step = /^steps\[(\d+)\]/.exec(path);
+    if (step && Number(step[1]) < spec.steps.length) {
+        return `step:${Number(step[1])}`;
+    }
+    return undefined;
+}
+
+function workspace(): HTMLElement {
+    const container = element('div', 'workspace');
+    container.append(pipelineRail(), stageEditor(), inspector());
+    return container;
+}
+
+function stageInfo(key: StageKey): StageInfo {
+    if (key === 'source') {
+        const source = spec.source;
+        const timeAttribute = isRecord(source['timeAttribute']) ? source['timeAttribute'] : undefined;
+        const time = timeAttribute?.['kind'] === 'eventTime'
+            ? ` · event time ${String(timeAttribute['column'] ?? '')}`
+            : timeAttribute?.['kind'] === 'processingTime' ? ' · processing time' : '';
+        const summary = source['type'] === 'datagen'
+            ? `Data generator · ${String(source['rowsPerSecond'] ?? '?')} rows/s`
+            : `${String(source['format'] ?? '').toUpperCase()} files · ${String(source['path'] || 'no path')}`;
+        const metadata = sourceMetadata;
+        return {
+            key,
+            number: '1',
+            title: 'Source',
+            summary: summary + time,
+            metadata,
+            columnCount: (metadata?.schema ?? sourceSchema).length || undefined
+        };
+    }
+    if (key === 'sink') {
+        const sink = spec.sink;
+        const metadata = pipelineByStep.at(-1) ?? sourceMetadata;
+        return {
+            key,
+            number: String(spec.steps.length + 2),
+            title: 'Sink',
+            summary: sink['type'] === 'filesystem'
+                ? `${String(sink['format'] ?? '').toUpperCase()} files · ${String(sink['path'] || 'no path')}`
+                : OPTION_LABELS[String(sink['type'])] ?? String(sink['type']),
+            metadata
+        };
+    }
+    if (key === 'settings') {
+        const settings = spec.settings;
+        const parts = [
+            settings['parallelism'] ? `parallelism ${String(settings['parallelism'])}` : '',
+            settings['checkpointIntervalSeconds'] ? `checkpoint ${String(settings['checkpointIntervalSeconds'])}s` : '',
+            settings['stateTtlSeconds'] ? `state TTL ${String(settings['stateTtlSeconds'])}s` : '',
+            settings['idleTimeoutSeconds'] ? `idle ${String(settings['idleTimeoutSeconds'])}s` : ''
+        ].filter(Boolean);
+        return { key, number: '⚙', title: 'Run settings', summary: parts.join(' · ') || 'Cluster defaults' };
+    }
+    const index = Number(key.slice('step:'.length));
+    const step = spec.steps[index];
+    const metadata = pipelineByStep[index];
+    return {
+        key,
+        number: String(index + 2),
+        title: stepTypeLabel(step?.['type']),
+        summary: step ? stepSummary(step) : '',
+        metadata,
+        columnCount: (metadata?.schema ?? schemaByStep[index] ?? []).length || undefined
+    };
+}
+
+function stepSummary(step: Record<string, unknown>): string {
+    const list = (value: unknown): string[] => Array.isArray(value) ? value.map(String) : [];
+    const count = (value: unknown): number => Array.isArray(value) ? value.length : 0;
+    const plural = (value: number, word: string): string => `${value} ${word}${value === 1 ? '' : 's'}`;
+    switch (step['type']) {
+        case 'filter':
+            return count(step['conditions'])
+                ? `${plural(count(step['conditions']), 'condition')}, ${step['mode'] === 'any' ? 'any' : 'all'} must match`
+                : 'No conditions yet';
+        case 'select': {
+            const columns = count(step['columns']);
+            const computed = count(step['computed']);
+            return computed ? `${plural(columns, 'column')} + ${computed} computed` : plural(columns, 'column');
+        }
+        case 'parse':
+            return step['kind'] === 'splitToRows'
+                ? `Split ${String(step['column'] || '?')} into rows`
+                : `Extract JSON from ${String(step['column'] || '?')}`;
+        case 'aggregate': {
+            const groupBy = list(step['groupBy']);
+            return `${groupBy.length ? `By ${groupBy.join(', ')}` : 'Global'} · ${plural(count(step['aggregates']), 'aggregate')}`;
+        }
+        case 'windowAggregate': {
+            const window = isRecord(step['window']) ? step['window'] : {};
+            const kind = String(window['kind'] ?? 'tumble');
+            const length = kind === 'hop' ? window['size'] : kind === 'cumulate' ? window['maxSize'] : kind === 'session' ? window['gap'] : window['size'];
+            return `${OPTION_LABELS[kind] ?? kind} ${shortDuration(length)} · ${plural(count(step['aggregates']), 'aggregate')}`;
+        }
+        case 'topN': {
+            const orderBy = isRecord(step['orderBy']) ? step['orderBy'] : {};
+            return `Top ${String(step['n'] ?? '?')} by ${String(orderBy['column'] || '?')} ${String(orderBy['direction'] ?? 'DESC')}`;
+        }
+        case 'deduplicate': {
+            const keys = list(step['keyColumns']);
+            return `Keep ${String(step['keep'] ?? 'first')} per ${keys.length ? keys.join(', ') : 'key'}`;
+        }
+        default:
+            return '';
+    }
+}
+
+function shortDuration(raw: unknown): string {
+    if (!isRecord(raw)) {
+        return '';
+    }
+    const units: Record<string, string> = { SECOND: 's', MINUTE: 'm', HOUR: 'h', DAY: 'd' };
+    return `${String(raw['value'] ?? '?')}${units[String(raw['unit'])] ?? ''}`;
+}
+
+function pipelineRail(): HTMLElement {
+    const nav = element('nav', 'pipeline');
+    nav.setAttribute('aria-label', 'Pipeline stages');
+    const title = element('div', 'pane-title');
+    title.textContent = 'Pipeline';
+    const list = element('ol', 'stage-list');
+    list.append(stageItem('source'));
+    spec.steps.forEach((_, index) => list.append(stageItem(`step:${index}`)));
+    const add = element('li', 'stage-add');
+    const addStep = selectInput(STEP_TYPES, '', value => {
+        if (value) {
+            spec.steps.push(defaultStep(value));
+            activeStage = `step:${spec.steps.length - 1}`;
+            changed();
+        }
+    }, '+ Add step…', OPTION_LABELS);
+    addStep.setAttribute('aria-label', 'Add a step');
+    addStep.dataset['focusKey'] = 'add-step';
+    add.append(addStep);
+    if (!spec.steps.length) {
+        add.append(textSpan('Steps transform rows between the source and the sink.', 'muted hint'));
+    }
+    list.append(add, stageItem('sink'));
+    const settings = element('div', 'stage-settings');
+    settings.append(stageButton('settings'));
+    nav.append(title, list, settings);
+    return nav;
+}
+
+function stageItem(key: StageKey): HTMLElement {
+    const item = element('li', 'stage-item');
+    item.append(stageButton(key));
+    return item;
+}
+
+function stageButton(key: StageKey): HTMLButtonElement {
+    const info = stageInfo(key);
+    const control = element('button', 'stage');
+    control.type = 'button';
+    control.dataset['focusKey'] = `stage-${key}`;
+    if (key === activeStage) {
+        control.classList.add('selected');
+        control.setAttribute('aria-current', 'step');
+    }
+    const number = textSpan(info.number, 'stage-number');
+    const body = element('span', 'stage-body');
+    body.append(textSpan(info.title, 'stage-title'), textSpan(info.summary, 'stage-summary'));
+    const meta = element('span', 'stage-meta');
+    if (info.columnCount) {
+        meta.append(textSpan(`${info.columnCount} col${info.columnCount === 1 ? '' : 's'}`, 'tag'));
+    }
+    if (info.metadata?.changelogMode === 'UPDATING' && key !== 'sink') {
+        meta.append(textSpan('updating', 'tag tag-accent'));
+    }
+    if (meta.childElementCount) {
+        body.append(meta);
+    }
+    control.append(number, body);
+    const stageIssues = issues.filter(item => stageForPath(item.path) === key);
+    if (stageIssues.length) {
+        const hasError = stageIssues.some(item => item.severity === 'error');
+        const count = textSpan(String(stageIssues.length), `issue-count ${hasError ? 'error' : 'warning'}`);
+        count.title = stageIssues.map(item => item.message).join('\n');
+        control.append(count);
+    }
+    control.title = `${info.title}: ${info.summary}`;
+    control.addEventListener('click', () => {
+        activeStage = key;
+        render();
+    });
+    control.addEventListener('keydown', event => {
+        const keys = stageKeys();
+        const position = keys.indexOf(key);
+        let next: number | undefined;
+        if (event.key === 'ArrowDown') {
+            next = Math.min(keys.length - 1, position + 1);
+        } else if (event.key === 'ArrowUp') {
+            next = Math.max(0, position - 1);
+        } else if (event.key === 'Home') {
+            next = 0;
+        } else if (event.key === 'End') {
+            next = keys.length - 1;
+        }
+        if (next === undefined) {
+            return;
+        }
+        event.preventDefault();
+        activeStage = keys[next];
+        render();
+        root?.querySelector<HTMLElement>(`[data-focus-key="stage-${activeStage}"]`)?.focus();
+    });
+    return control;
+}
+
+function stageEditor(): HTMLElement {
+    const main = element('section', 'editor');
+    const info = stageInfo(activeStage);
+    main.setAttribute('aria-label', `${info.title} settings`);
+    const header = element('div', 'stage-header');
+    const titles = element('div', 'stage-heading');
+    const eyebrow = textSpan(
+        activeStage === 'source'
+            ? 'Input'
+            : activeStage === 'sink'
+                ? 'Output'
+                : activeStage === 'settings'
+                    ? 'Job'
+                    : `Transform · ${Number(activeStage.slice('step:'.length)) + 1} of ${spec.steps.length}`,
+        'eyebrow'
+    );
+    const title = element('h2');
+    title.textContent = activeStage.startsWith('step:') ? `Step ${Number(activeStage.slice(5)) + 1}` : info.title;
+    titles.append(eyebrow, title);
+    const actions = element('div', 'stage-actions');
+    let body: HTMLElement;
+
+    if (activeStage === 'source') {
+        actions.append(previewButton('source', 'Preview source'));
+        body = sourceForm();
+    } else if (activeStage === 'sink') {
+        actions.append(previewButton(finalTarget(), 'Preview final result'));
+        body = sinkForm();
+    } else if (activeStage === 'settings') {
+        body = settingsForm();
+    } else {
+        const index = Number(activeStage.slice('step:'.length));
+        const step = spec.steps[index];
+        const typeSelect = selectInput(STEP_TYPES, String(step['type']), value => {
+            spec.steps[index] = defaultStep(value);
+            changed();
+        }, undefined, OPTION_LABELS);
+        typeSelect.setAttribute('aria-label', 'Step type');
+        typeSelect.classList.add('type-select');
+        titles.append(typeSelect);
+        const up = button('↑', () => moveStep(index, -1), index === 0, 'icon');
+        up.setAttribute('aria-label', 'Move step up');
+        up.title = 'Move up';
+        const down = button('↓', () => moveStep(index, 1), index === spec.steps.length - 1, 'icon');
+        down.setAttribute('aria-label', 'Move step down');
+        down.title = 'Move down';
+        actions.append(
+            up,
+            down,
+            button('Delete', () => deleteStep(index), false, 'danger'),
+            previewButton(index, 'Preview step')
+        );
+        body = element('div', 'card');
+        body.append(stepForm(step, index));
+    }
+    header.append(titles, actions);
+    main.append(header);
+
+    const renderedPaths = new Set(
+        [...body.querySelectorAll<HTMLElement>('[data-issue-path]')].map(node => node.dataset['issuePath'])
+    );
+    const unplaced = issues.filter(item => stageForPath(item.path) === activeStage && !renderedPaths.has(item.path));
+    if (unplaced.length) {
+        const list = element('ul', 'issue-list stage-issue-list');
+        for (const item of unplaced) {
+            const entry = element('li', item.severity);
+            entry.textContent = item.message;
+            list.append(entry);
+        }
+        main.append(list);
+    }
+    main.append(body);
+    return main;
+}
+
+function finalTarget(): 'source' | number {
+    return spec.steps.length ? spec.steps.length - 1 : 'source';
+}
+
+function stageTarget(key: StageKey): 'source' | number {
+    if (key === 'source') {
+        return 'source';
+    }
+    if (key.startsWith('step:')) {
+        return Number(key.slice('step:'.length));
+    }
+    return finalTarget();
+}
+
+function previewButton(target: 'source' | number, title: string): HTMLButtonElement {
+    return button(`▶ ${title}`, () => {
+        inspectorTab = 'preview';
+        post({ type: 'preview', spec, target });
+    }, previewRunning || errorCount() > 0);
+}
+
+function inspector(): HTMLElement {
+    const aside = element('aside', 'inspector');
+    aside.setAttribute('aria-label', 'Stage output');
+    const tabs = element('div', 'inspector-tabs');
+    tabs.setAttribute('role', 'tablist');
+    const entries: Array<[typeof inspectorTab, string]> = [
+        ['schema', 'Schema'],
+        ['preview', previewRunning ? 'Preview ●' : 'Preview'],
+        ['sql', 'SQL']
+    ];
+    for (const [index, [key, label]] of entries.entries()) {
+        const tab = element('button', 'inspector-tab');
+        tab.type = 'button';
+        tab.textContent = label;
+        tab.dataset['focusKey'] = `inspector-${key}`;
+        tab.setAttribute('role', 'tab');
+        tab.setAttribute('aria-selected', String(key === inspectorTab));
+        tab.tabIndex = key === inspectorTab ? 0 : -1;
+        tab.addEventListener('click', () => {
+            inspectorTab = key;
             render();
         });
-        control.addEventListener('keydown', event => {
-            let nextIndex: number | undefined;
-            if (event.key === 'ArrowRight' || event.key === 'ArrowDown') {
-                nextIndex = (index + 1) % tabs.length;
-            } else if (event.key === 'ArrowLeft' || event.key === 'ArrowUp') {
-                nextIndex = (index - 1 + tabs.length) % tabs.length;
-            } else if (event.key === 'Home') {
-                nextIndex = 0;
-            } else if (event.key === 'End') {
-                nextIndex = tabs.length - 1;
-            }
-            if (nextIndex === undefined) {
+        tab.addEventListener('keydown', event => {
+            const offset = event.key === 'ArrowRight' ? 1 : event.key === 'ArrowLeft' ? -1 : 0;
+            if (!offset) {
                 return;
             }
             event.preventDefault();
-            activeBuilderTab = tabs[nextIndex].key;
+            inspectorTab = entries[(index + offset + entries.length) % entries.length][0];
             render();
-            root?.querySelector<HTMLButtonElement>('.builder-tab[aria-selected="true"]')?.focus();
+            root?.querySelector<HTMLElement>(`[data-focus-key="inspector-${inspectorTab}"]`)?.focus();
         });
-        tabList.append(control);
+        tabs.append(tab);
     }
-    return tabList;
-}
-
-function addStepControl(): HTMLElement {
-    const wrapper = element('div', 'add-step-control');
-    const addStep = selectInput(
-        ['filter', 'select', 'parse', 'aggregate', 'windowAggregate', 'topN', 'deduplicate'],
-        '',
-        value => {
-            if (value) {
-                spec.steps.push(defaultStep(value));
-                activeBuilderTab = `step:${spec.steps.length - 1}`;
-                changed();
-            }
-        },
-        'Add a step...'
-    );
-    addStep.setAttribute('aria-label', 'Add a step');
-    wrapper.append(addStep);
-    return wrapper;
-}
-
-function builderTabPanel(): HTMLElement {
-    const panel = element('section', 'builder-tab-panel');
-    panel.id = 'job-stage-panel';
-    panel.setAttribute('role', 'tabpanel');
-    panel.setAttribute('aria-labelledby', tabId(activeBuilderTab));
-    panel.tabIndex = 0;
-
-    if (activeBuilderTab === 'source') {
-        panel.append(heading('Source'), jobNameForm(), sourceForm());
-    } else if (activeBuilderTab === 'sink') {
-        panel.append(heading('Sink'), sinkForm());
-    } else if (activeBuilderTab === 'run') {
-        panel.append(heading('Run'), settingsForm(), actionButtons());
-    } else if (activeBuilderTab === 'sql') {
-        panel.append(
-            heading('Generated SQL'),
-            textBlock(sql.length ? sql.join(';\n\n') : 'Complete a valid source and steps to preview SQL.', 'sql'),
-            issuesView()
-        );
-        if (resultMessage) {
-            const status = element('p', 'result');
-            status.textContent = resultMessage;
-            panel.append(status);
-        }
-        if (resultJobId) {
-            panel.append(button(`Open job ${resultJobId}`, () => post({ type: 'openJob', jobID: resultJobId! })));
-        }
-    } else if (activeBuilderTab === 'schema') {
-        panel.append(heading('Schema at this point'), schemaTable());
-    } else if (activeBuilderTab === 'preview') {
-        panel.append(previewPanel());
+    const body = element('div', 'inspector-body');
+    body.setAttribute('role', 'tabpanel');
+    if (inspectorTab === 'schema') {
+        body.append(schemaTable(activeStage));
+    } else if (inspectorTab === 'preview') {
+        body.append(previewPanel());
     } else {
-        const index = Number(activeBuilderTab.slice('step:'.length));
-        const step = spec.steps[index];
-        if (!step) {
-            activeBuilderTab = 'source';
-            return builderTabPanel();
-        }
-        const card = element('div', 'card');
-        const controls = element('div', 'step-header');
-        controls.append(
-            heading(`Step ${index + 1}: ${stepTypeLabel(step['type'])}`),
-            selectInput(
-                ['filter', 'select', 'parse', 'aggregate', 'windowAggregate', 'topN', 'deduplicate'],
-                String(step['type']),
-                value => {
-                    spec.steps[index] = defaultStep(value);
-                    changed();
-                }
-            ),
-            button('Up', () => moveStep(index, -1), index === 0),
-            button('Down', () => moveStep(index, 1), index === spec.steps.length - 1),
-            button('Delete step', () => deleteStep(index)),
-            button('Preview step', () => post({ type: 'preview', spec, target: index }))
+        const toolbar = element('div', 'inspector-toolbar');
+        toolbar.append(
+            textSpan(sql.length ? `${sql.length} statement${sql.length === 1 ? '' : 's'}` : 'No SQL yet', 'muted'),
+            button('Copy', () => post({ type: 'copySql', spec }), !sql.length, 'ghost')
         );
-        card.append(controls, stepForm(step, index));
-        panel.append(card);
+        body.append(
+            toolbar,
+            textBlock(sql.length ? `${sql.join(';\n\n')};` : 'Fix the validation errors to generate SQL.', 'sql')
+        );
     }
-    return panel;
-}
-
-function tabId(key: string): string {
-    return `job-stage-tab-${key.replace(':', '-')}`;
+    aside.append(tabs, body);
+    return aside;
 }
 
 function stepTypeLabel(value: unknown): string {
-    const labels: Record<string, string> = {
-        filter: 'Filter',
-        select: 'Select',
-        parse: 'Parse',
-        aggregate: 'Aggregate',
-        windowAggregate: 'Window aggregate',
-        topN: 'Top-N',
-        deduplicate: 'Deduplicate'
-    };
-    return labels[String(value)] ?? 'Step';
-}
-
-function jobNameForm(): HTMLElement {
-    const wrapper = element('div', 'field');
-    const input = textInput(spec.name, value => {
-        spec.name = value;
-        changed();
-    });
-    wrapper.append(labelled('Job name', input, 'name'));
-    return wrapper;
+    return OPTION_LABELS[String(value)] ?? 'Step';
 }
 
 function sourceForm(): HTMLElement {
-    const wrapper = element('div', 'card');
-    wrapper.append(labelled('Source type', selectInput(
+    const container = element('div', 'stage-sections');
+    const connection = section('Connection');
+    const grid = element('div', 'form-grid');
+    grid.append(labelled('Source type', selectInput(
         ['datagen', 'filesystem'],
         String(spec.source['type']),
-        value => setSource(value)
+        value => setSource(value),
+        undefined,
+        OPTION_LABELS
     ), 'source.type'));
 
+    const schema = section('Columns');
+    const schemaGrid = element('div', 'form-grid');
     if (spec.source['type'] === 'datagen') {
-        wrapper.append(
-            labelled('Rows per second', numberInput(spec.source['rowsPerSecond'], value => {
-                spec.source['rowsPerSecond'] = value;
-                changed();
-            }), 'source.rowsPerSecond'),
-            jsonField('Fields (JSON)', spec.source['fields'], value => {
-                spec.source['fields'] = value;
-                changed();
-            }, 'source.fields')
-        );
+        grid.append(labelled('Rows per second', numberInput(spec.source['rowsPerSecond'], value => {
+            spec.source['rowsPerSecond'] = value;
+            changed();
+        }), 'source.rowsPerSecond'));
+        schemaGrid.append(jsonField('Fields (JSON)', spec.source['fields'], value => {
+            spec.source['fields'] = value;
+            changed();
+        }, 'source.fields'));
     } else {
-        wrapper.append(
-            labelled('Path', textInput(String(spec.source['path'] ?? ''), value => {
-                spec.source['path'] = value;
-                changed();
-            }), 'source.path'),
-            labelled('Format', selectInput(['raw', 'json', 'csv'], String(spec.source['format']), value => setSourceFormat(value)), 'source.format'),
-            labelled('Watch directory', checkboxInput(Boolean(spec.source['watch']), value => {
+        const path = labelled('Path', textInput(String(spec.source['path'] ?? ''), value => {
+            spec.source['path'] = value;
+            changed();
+        }, '/opt/flink/data/input'), 'source.path');
+        path.classList.add('wide');
+        grid.append(
+            path,
+            labelled('Format', selectInput(['raw', 'json', 'csv'], String(spec.source['format']), value => setSourceFormat(value), undefined, OPTION_LABELS), 'source.format'),
+            labelled('Watch directory for new files', checkboxInput(Boolean(spec.source['watch']), value => {
                 spec.source['watch'] = value;
                 changed();
             }), 'source.watch')
         );
         if (spec.source['format'] === 'raw') {
-            wrapper.append(labelled('Column name', textInput(String(spec.source['columnName'] ?? 'line'), value => {
+            schemaGrid.append(labelled('Column name', textInput(String(spec.source['columnName'] ?? 'line'), value => {
                 spec.source['columnName'] = value;
                 changed();
             }), 'source.columnName'));
         } else {
-            wrapper.append(jsonField('Fields (JSON)', spec.source['fields'], value => {
-                spec.source['fields'] = value;
-                changed();
-            }, 'source.fields'));
-            wrapper.append(jsonField('Options (JSON)', spec.source['options'] ?? {}, value => {
-                spec.source['options'] = value;
-                changed();
-            }, 'source.options'));
+            schemaGrid.append(
+                jsonField('Fields (JSON)', spec.source['fields'], value => {
+                    spec.source['fields'] = value;
+                    changed();
+                }, 'source.fields'),
+                jsonField('Format options (JSON)', spec.source['options'] ?? {}, value => {
+                    spec.source['options'] = value;
+                    changed();
+                }, 'source.options')
+            );
         }
     }
-    wrapper.append(sourceTimeAttributeForm());
-    wrapper.append(button('Preview source', () => post({ type: 'preview', spec, target: 'source' })));
+    connection.append(grid);
+    schema.append(schemaGrid);
     if (spec.source['type'] === 'filesystem' && spec.source['format'] !== 'raw') {
-        wrapper.append(button('Infer from sample file...', () => post({ type: 'inferSample' })));
+        const actions = element('div', 'actions');
+        actions.append(
+            button('Infer from sample file…', () => post({ type: 'inferSample' })),
+            textSpan('Reads up to 64 KB locally; nothing is sent to Flink.', 'muted')
+        );
+        schema.append(actions);
     }
     if (inferenceError) {
         const error = element('p', 'error');
         error.textContent = inferenceError;
-        wrapper.append(error);
+        schema.append(error);
     }
     if (inferenceResult) {
-        wrapper.append(inferenceReviewForm());
+        schema.append(inferenceReviewForm());
     }
-    return wrapper;
+    const time = section('Time');
+    time.append(sourceTimeAttributeForm());
+    container.append(connection, schema, time);
+    return container;
+}
+
+function section(title: string): HTMLElement {
+    const card = element('section', 'card');
+    const heading = element('h3');
+    heading.textContent = title;
+    card.append(heading);
+    return card;
 }
 
 function sourceTimeAttributeForm(): HTMLElement {
-    const wrapper = element('div', 'fields');
+    const wrapper = element('div', 'form-grid');
     const current = isRecord(spec.source['timeAttribute'])
         ? spec.source['timeAttribute'] as Record<string, unknown>
         : undefined;
@@ -453,7 +846,9 @@ function sourceTimeAttributeForm(): HTMLElement {
                 };
             }
             changed();
-        }
+        },
+        undefined,
+        OPTION_LABELS
     ), 'source.timeAttribute'));
     if (kind === 'eventTime') {
         const timestampColumns = sourceColumns().filter(column => column.type === 'TIMESTAMP(3)');
@@ -493,7 +888,7 @@ function sourceColumns(): Column[] {
 
 function inferenceReviewForm(): HTMLElement {
     const result = inferenceResult!;
-    const card = element('section', 'card inference-review');
+    const card = element('section', 'inference-review');
     const title = element('p', 'muted');
     title.textContent = `Review inferred fields from ${inferenceFileName} (${result.sampledRows} sampled rows${result.truncated ? ', sample truncated' : ''}).`;
     card.append(title);
@@ -522,7 +917,8 @@ function inferenceReviewForm(): HTMLElement {
     actions.append(button(
         inferenceApplied ? 'Fields applied' : 'Apply inferred fields',
         applyInferredFields,
-        inferenceApplied
+        inferenceApplied,
+        'primary'
     ));
     if (result.eventTimeSuggestion) {
         const suggestion = result.eventTimeSuggestion;
@@ -596,16 +992,16 @@ function applyInferredFields(): void {
 }
 
 function stepForm(step: Record<string, unknown>, index: number): HTMLElement {
-    const wrapper = element('div', 'fields');
+    const wrapper = element('div', 'form-grid');
     const columns = schemaAt(index);
     if (step['type'] === 'filter') {
         wrapper.append(labelled('Match', selectInput(['all', 'any'], String(step['mode']), value => {
             step['mode'] = value;
             changed();
-        }), `steps[${index}].mode`));
+        }, undefined, OPTION_LABELS), `steps[${index}].mode`));
         const conditions = Array.isArray(step['conditions']) ? step['conditions'] as Array<Record<string, unknown>> : [];
         conditions.forEach((condition, conditionIndex) => {
-            const row = element('div', 'step-header');
+            const row = element('div', 'row');
             const column = columns.find(item => item.name === condition['column']);
             row.append(
                 selectInput(columns.map(column => column.name), String(condition['column'] ?? ''), value => {
@@ -636,7 +1032,7 @@ function stepForm(step: Record<string, unknown>, index: number): HTMLElement {
                     condition['op'] === 'IN' ? 'Comma-separated values' : 'Value'
                 ));
             }
-            row.append(button('Remove condition', () => {
+            row.append(removeButton('Remove condition', () => {
                 conditions.splice(conditionIndex, 1);
                 changed();
             }));
@@ -646,7 +1042,7 @@ function stepForm(step: Record<string, unknown>, index: number): HTMLElement {
                 issueView(`steps[${index}].conditions[${conditionIndex}].value`)
             );
         });
-        wrapper.append(button('Add condition', () => {
+        wrapper.append(button('+ Add condition', () => {
             conditions.push({ column: columns[0]?.name ?? '', op: '=', value: '' });
             step['conditions'] = conditions;
             changed();
@@ -679,7 +1075,7 @@ function stepForm(step: Record<string, unknown>, index: number): HTMLElement {
         });
         const computed = Array.isArray(step['computed']) ? step['computed'] as Array<Record<string, unknown>> : [];
         computed.forEach((item, computedIndex) => {
-            const row = element('div', 'step-header');
+            const row = element('div', 'row');
             row.append(
                 textInput(String(item['as'] ?? ''), value => {
                     item['as'] = value;
@@ -691,13 +1087,13 @@ function stepForm(step: Record<string, unknown>, index: number): HTMLElement {
                 }, 'Expression')
             );
             row.append(...expressionFields(item, columns));
-            row.append(button('Remove', () => {
+            row.append(removeButton('Remove computed column', () => {
                 computed.splice(computedIndex, 1);
                 changed();
             }));
             wrapper.append(row);
         });
-        wrapper.append(button('Add computed column', () => {
+        wrapper.append(button('+ Add computed column', () => {
             computed.push({ as: '', expr: defaultExpression('column', columns) });
             step['computed'] = computed;
             changed();
@@ -707,7 +1103,7 @@ function stepForm(step: Record<string, unknown>, index: number): HTMLElement {
             labelled('Parse type', selectInput(['jsonValue', 'splitToRows'], String(step['kind']), value => {
                 step['kind'] = value;
                 changed();
-            }), `steps[${index}].kind`),
+            }, undefined, OPTION_LABELS), `steps[${index}].kind`),
             labelled('Input column', selectInput(columns.map(column => column.name), String(step['column'] ?? ''), value => {
                 step['column'] = value;
                 changed();
@@ -777,7 +1173,7 @@ function stepForm(step: Record<string, unknown>, index: number): HTMLElement {
             labelled('Keep', selectInput(['first', 'last'], String(step['keep'] ?? 'first'), value => {
                 step['keep'] = value;
                 changed();
-            }), `steps[${index}].keep`),
+            }, undefined, OPTION_LABELS), `steps[${index}].keep`),
             labelled('Order by time attribute', selectInput(
                 timeColumn ? [timeColumn] : [],
                 String(step['orderColumn'] ?? timeColumn ?? ''),
@@ -800,27 +1196,39 @@ function groupByEditor(
     labelPrefix = 'Group by'
 ): HTMLElement[] {
     const selected = Array.isArray(step[property]) ? step[property] as string[] : [];
-    return columns.map((column, columnIndex) => {
-        const field = labelled(`${labelPrefix} ${column.name}`, checkboxInput(
-            selected.includes(column.name),
-            checked => {
-                step[property] = checked
-                    ? [...selected, column.name]
-                    : selected.filter(name => name !== column.name);
-                changed();
-            }
-        ), `steps[${index}].${property}[${columnIndex}]`);
-        return field;
+    const group = element('fieldset', 'chip-group');
+    const legend = element('legend');
+    legend.textContent = labelPrefix;
+    group.append(legend);
+    const chips = element('div', 'chips');
+    if (!columns.length) {
+        chips.append(textSpan('Columns appear once the previous stage is valid.', 'muted'));
+    }
+    columns.forEach((column, columnIndex) => {
+        const chip = element('label', 'chip');
+        const input = checkboxInput(selected.includes(column.name), checked => {
+            step[property] = checked
+                ? [...selected, column.name]
+                : selected.filter(name => name !== column.name);
+            changed();
+        });
+        chip.append(input, textSpan(column.name, ''), textSpan(column.type, 'chip-type'));
+        chips.append(chip, issueView(`steps[${index}].${property}[${columnIndex}]`));
     });
+    group.append(chips, issueView(`steps[${index}].${property}`));
+    return [group];
 }
 
 function aggregateEditor(step: Record<string, unknown>, columns: Column[], index: number): HTMLElement[] {
-    const wrapper = element('div', 'fields');
+    const wrapper = element('fieldset', 'fields');
+    const legend = element('legend');
+    legend.textContent = 'Aggregates';
+    wrapper.append(legend);
     const aggregates = Array.isArray(step['aggregates'])
         ? step['aggregates'] as Array<Record<string, unknown>>
         : [];
     aggregates.forEach((aggregate, aggregateIndex) => {
-        const row = element('div', 'step-header');
+        const row = element('div', 'row');
         row.append(
             selectInput(['COUNT', 'SUM', 'AVG', 'MIN', 'MAX'], String(aggregate['fn']), value => {
                 aggregate['fn'] = value;
@@ -834,7 +1242,7 @@ function aggregateEditor(step: Record<string, unknown>, columns: Column[], index
                 aggregate['as'] = value;
                 changed();
             }, 'Output name'),
-            button('Remove', () => {
+            removeButton('Remove aggregate', () => {
                 aggregates.splice(aggregateIndex, 1);
                 changed();
             })
@@ -845,7 +1253,7 @@ function aggregateEditor(step: Record<string, unknown>, columns: Column[], index
             issueView(`steps[${index}].aggregates[${aggregateIndex}].as`)
         );
     });
-    wrapper.append(button('Add aggregate', () => {
+    wrapper.append(button('+ Add aggregate', () => {
         aggregates.push({ fn: 'COUNT', as: '' });
         step['aggregates'] = aggregates;
         changed();
@@ -860,7 +1268,7 @@ function windowAggregateForm(step: Record<string, unknown>, columns: Column[], i
         labelled('Window type', selectInput(['tumble', 'hop', 'cumulate', 'session'], kind, value => {
             step['window'] = defaultWindow(value);
             changed();
-        }), `steps[${index}].window.kind`)
+        }, undefined, OPTION_LABELS), `steps[${index}].window.kind`)
     ];
     if (kind === 'tumble') {
         controls.push(durationInput('Window size', window['size'], value => {
@@ -954,7 +1362,7 @@ function durationInput(
     path: string
 ): HTMLElement {
     const duration = isRecord(raw) ? raw : { value: 1, unit: 'MINUTE' };
-    const row = element('div', 'step-header');
+    const row = element('div', 'row');
     const amount = numberInput(duration['value'], value => {
         onChange({ value, unit: String(duration['unit'] ?? 'MINUTE') });
     });
@@ -1033,30 +1441,32 @@ function addTimelineRect(svg: SVGSVGElement, x: number, y: number, width: number
 }
 
 function sinkForm(): HTMLElement {
-    const wrapper = element('div', 'card');
+    const wrapper = element('div', 'card form-grid');
     wrapper.append(labelled('Sink type', selectInput(['print', 'blackhole', 'filesystem'], String(spec.sink['type']), value => {
         spec.sink = value === 'filesystem'
             ? { type: value, path: '', format: 'json' }
             : { type: value };
         changed();
-    }), 'sink.type'));
+    }, undefined, OPTION_LABELS), 'sink.type'));
     if (spec.sink['type'] === 'filesystem') {
+        const path = labelled('Path', textInput(String(spec.sink['path'] ?? ''), value => {
+            spec.sink['path'] = value;
+            changed();
+        }, '/opt/flink/data/output'), 'sink.path');
+        path.classList.add('wide');
         wrapper.append(
-            labelled('Path', textInput(String(spec.sink['path'] ?? ''), value => {
-                spec.sink['path'] = value;
-                changed();
-            }), 'sink.path'),
+            path,
             labelled('Format', selectInput(['json', 'csv'], String(spec.sink['format']), value => {
                 spec.sink['format'] = value;
                 changed();
-            }), 'sink.format')
+            }, undefined, OPTION_LABELS), 'sink.format')
         );
     }
     return wrapper;
 }
 
 function settingsForm(): HTMLElement {
-    const wrapper = element('div', 'card');
+    const wrapper = element('div', 'card form-grid');
     for (const [key, title] of [
         ['parallelism', 'Parallelism'],
         ['checkpointIntervalSeconds', 'Checkpoint interval (seconds)'],
@@ -1068,49 +1478,35 @@ function settingsForm(): HTMLElement {
             changed();
         }, true), `settings.${key}`));
     }
-    if (readOnly) {
-        const warning = element('p', 'warning');
-        warning.textContent = 'This profile is read-only. Job submission is disabled.';
-        wrapper.append(warning);
-    }
+    const hint = textSpan('Leave a value empty to use the cluster default.', 'muted wide');
+    wrapper.append(hint);
     return wrapper;
 }
 
-function actionButtons(): HTMLElement {
-    const wrapper = element('div', 'actions');
-    wrapper.append(
-        button('Preview final result', () => post({
-            type: 'preview',
-            spec,
-            target: spec.steps.length ? spec.steps.length - 1 : 'source'
-        })),
-        ...(previewRunning ? [button('Cancel preview', () => post({ type: 'cancelPreview' }))] : []),
-        button('Validate', () => post({ type: 'validate', spec })),
-        button('Submit', () => post({ type: 'submit', spec }), readOnly),
-        button('Copy SQL', () => post({ type: 'copySql', spec })),
-        button('Save Spec', () => post({ type: 'save', spec })),
-        button('Load Spec', () => post({ type: 'load' }))
-    );
-    return wrapper;
-}
-
-function schemaTable(): HTMLElement {
-    const section = element('div', 'card');
+function schemaTable(stage: StageKey): HTMLElement {
+    const section = element('div', 'schema-view');
     if (schemaError) {
         const error = element('p', 'warning');
         error.textContent = schemaError;
         section.append(error);
     }
-    const metadata = pipelineByStep.at(-1) ?? sourceMetadata;
-    const schema = metadata?.schema ?? schemaByStep.at(-1) ?? sourceSchema;
-    const timeLabel = element('p', 'muted');
-    timeLabel.textContent = metadata?.timeAttribute
-        ? `Time attribute: ${metadata.timeAttribute}`
-        : 'Time attribute: none';
-    section.append(timeLabel);
-    const modeLabel = element('p', 'muted');
-    modeLabel.textContent = `Result mode: ${metadata?.changelogMode ?? changelogMode}`;
-    section.append(modeLabel);
+    const stepIndex = stage.startsWith('step:') ? Number(stage.slice('step:'.length)) : undefined;
+    const metadata = stage === 'source'
+        ? sourceMetadata
+        : stepIndex !== undefined ? pipelineByStep[stepIndex] : pipelineByStep.at(-1) ?? sourceMetadata;
+    const schema = metadata?.schema
+        ?? (stage === 'source' ? sourceSchema : stepIndex !== undefined ? schemaByStep[stepIndex] : schemaByStep.at(-1) ?? sourceSchema)
+        ?? [];
+    const caption = element('p', 'muted');
+    caption.textContent = stage === 'source'
+        ? 'Columns produced by the source.'
+        : stepIndex !== undefined ? `Columns after step ${stepIndex + 1}.` : 'Columns written to the sink.';
+    const facts = element('div', 'facts');
+    facts.append(
+        fact('Result mode', metadata?.changelogMode ?? changelogMode, (metadata?.changelogMode ?? changelogMode) === 'UPDATING' ? 'tag tag-accent' : 'tag'),
+        fact('Time attribute', metadata?.timeAttribute ?? 'none', metadata?.timeAttribute ? 'tag' : 'tag tag-muted')
+    );
+    section.append(caption, facts);
     if (metadata?.lostTimeAttributeAt) {
         const lost = element('p', 'warning');
         lost.textContent = `The time attribute was lost at ${metadata.lostTimeAttributeAt}.`;
@@ -1127,9 +1523,9 @@ function schemaTable(): HTMLElement {
         section.append(empty);
         return section;
     }
-    const table = element('table');
+    const table = element('table', 'data-table');
     const header = element('tr');
-    for (const title of ['Column', 'Type', 'Time attribute']) {
+    for (const title of ['Column', 'Type', '']) {
         const cell = element('th');
         cell.textContent = title;
         header.append(cell);
@@ -1144,7 +1540,9 @@ function schemaTable(): HTMLElement {
         const type = element('td');
         type.textContent = column.type;
         const time = element('td');
-        time.textContent = column.name === metadata?.timeAttribute ? 'Yes' : '';
+        if (column.name === metadata?.timeAttribute) {
+            time.append(textSpan('time', 'tag'));
+        }
         row.append(name, type, time);
         body.append(row);
     }
@@ -1153,26 +1551,25 @@ function schemaTable(): HTMLElement {
     return section;
 }
 
-function issuesView(): HTMLElement {
-    const wrapper = element('div', 'issues');
-    for (const item of issues) {
-        const issue = element('p', item.severity);
-        issue.textContent = `${item.path}: ${item.message}`;
-        wrapper.append(issue);
-    }
+function fact(label: string, value: string, className: string): HTMLElement {
+    const wrapper = element('div', 'fact');
+    wrapper.append(textSpan(label, 'muted'), textSpan(value, className));
     return wrapper;
 }
 
 function previewPanel(): HTMLElement {
-    const section = element('section', 'card preview-results');
-    const title = element('h3');
-    title.textContent = 'Preview results';
-    section.append(title);
+    const section = element('section', 'preview-results');
+    const target = stageTarget(activeStage);
+    const toolbar = element('div', 'inspector-toolbar');
     if (previewRunning) {
-        const status = element('p', 'muted');
-        status.textContent = 'Preview is running…';
-        section.append(status, button('Cancel preview', () => post({ type: 'cancelPreview' })));
+        toolbar.append(
+            textSpan('Running preview…', 'muted running'),
+            button('Cancel', () => post({ type: 'cancelPreview' }), false, 'ghost')
+        );
+    } else {
+        toolbar.append(previewButton(target, `Preview ${targetLabel(target).toLowerCase()}`));
     }
+    section.append(toolbar);
     if (previewWarning) {
         const warning = element('p', 'warning');
         warning.textContent = previewWarning;
@@ -1180,16 +1577,23 @@ function previewPanel(): HTMLElement {
     }
     if (!previewResult) {
         if (!previewRunning) {
-            const hint = element('p', 'muted');
-            hint.textContent = 'Preview the source, a step, or the final result to see sample rows.';
+            const hint = element('p', 'empty');
+            hint.textContent = errorCount()
+                ? 'Fix the validation errors, then preview this stage to see sample rows.'
+                : 'Run a bounded preview on the SQL Gateway to see sample rows for this stage. Nothing is written to the sink.';
             section.append(hint);
         }
         return section;
     }
     const result = previewResult;
     const summary = element('p', 'muted');
-    summary.textContent = `${targetLabel(result.target)}: ${result.error ? 'failed' : 'completed'} in ${result.durationMs} ms; ${result.rowCount} row${result.rowCount === 1 ? '' : 's'} fetched.`;
+    summary.textContent = `${targetLabel(result.target)} · ${result.error ? 'failed' : 'completed'} in ${(result.durationMs / 1000).toFixed(1)} s · ${result.rowCount} row${result.rowCount === 1 ? '' : 's'}`;
     section.append(summary);
+    if (result.target !== target) {
+        const other = element('p', 'muted');
+        other.textContent = `This result is for ${targetLabel(result.target).toLowerCase()}, not the selected stage.`;
+        section.append(other);
+    }
     if (result.error) {
         const error = element('pre', 'error');
         error.textContent = result.error;
@@ -1214,9 +1618,11 @@ function previewPanel(): HTMLElement {
     const displayedRows = showFinalState && result.keyColumns?.length
         ? applyChangelog(namedRows, result.keyColumns) ?? []
         : namedRows;
-    const rowCount = element('p', 'muted');
-    rowCount.textContent = `${displayedRows.length} row${displayedRows.length === 1 ? '' : 's'} shown${showFinalState ? ' (final state)' : ''}.`;
-    section.append(rowCount);
+    if (showFinalState) {
+        const rowCount = element('p', 'muted');
+        rowCount.textContent = `${displayedRows.length} row${displayedRows.length === 1 ? '' : 's'} in the final state.`;
+        section.append(rowCount);
+    }
     if (result.truncated) {
         const truncated = element('p', 'warning');
         truncated.textContent = `Truncated at ${originalRows.length} rows.`;
@@ -1227,7 +1633,8 @@ function previewPanel(): HTMLElement {
         hint.textContent = previewEmptyHint(result.target);
         section.append(hint);
     }
-    const table = element('table');
+    const scroller = element('div', 'table-scroll');
+    const table = element('table', 'data-table');
     const header = element('tr');
     const showKind = !showFinalState
         && (result.changelogMode === 'UPDATING' || hasKinds);
@@ -1238,7 +1645,7 @@ function previewPanel(): HTMLElement {
     }
     for (const column of result.columns) {
         const cell = element('th');
-        cell.textContent = `${column.name} (${column.type})`;
+        cell.append(textSpan(column.name, ''), textSpan(column.type, 'column-type'));
         header.append(cell);
     }
     const head = element('thead');
@@ -1259,7 +1666,8 @@ function previewPanel(): HTMLElement {
         body.append(tr);
     }
     table.append(head, body);
-    section.append(table);
+    scroller.append(table);
+    section.append(scroller);
     return section;
 }
 
@@ -1310,11 +1718,15 @@ function previewEmptyHint(target: 'source' | number): string {
 }
 
 function targetLabel(target: 'source' | number): string {
-    return target === 'source' ? 'Source' : `Step ${target + 1}`;
+    if (target === 'source') {
+        return 'Source';
+    }
+    return target === spec.steps.length - 1 ? `Step ${target + 1} (final result)` : `Step ${target + 1}`;
 }
 
 function issueView(path: string): HTMLElement {
     const wrapper = element('span', 'inline-issue');
+    wrapper.dataset['issuePath'] = path;
     wrapper.textContent = issues.filter(item => item.path === path).map(item => item.message).join(' ');
     return wrapper;
 }
@@ -1325,24 +1737,29 @@ function jsonField(
     onValue: (value: unknown) => void,
     path: string
 ): HTMLElement {
-    const wrapper = element('div', 'field');
+    const wrapper = element('div', 'field-group wide');
     const textarea = element('textarea');
+    textarea.spellcheck = false;
+    textarea.rows = Math.min(12, Math.max(4, JSON.stringify(value ?? [], null, 2).split('\n').length));
     textarea.value = JSON.stringify(value ?? [], null, 2);
     textarea.addEventListener('change', () => {
         try {
             onValue(JSON.parse(textarea.value) as unknown);
         } catch {
-            const error = issueView(path);
-            error.textContent = 'Enter valid JSON.';
-            wrapper.append(error);
+            textarea.classList.add('invalid');
+            jsonError.textContent = 'Enter valid JSON. The last valid value is still used.';
         }
     });
-    wrapper.append(labelled(title, textarea, path), issueView(path));
+    const jsonError = element('span', 'inline-issue');
+    wrapper.append(labelled(title, textarea, path), jsonError);
     return wrapper;
 }
 
 function schemaAt(stepIndex: number): Column[] {
-    return stepIndex === 0 ? sourceSchema : schemaByStep[stepIndex - 1] ?? [];
+    if (stepIndex === 0) {
+        return sourceSchema.length ? sourceSchema : sourceColumns();
+    }
+    return schemaByStep[stepIndex - 1] ?? [];
 }
 
 function setSource(type: string): void {
@@ -1548,14 +1965,14 @@ function moveStep(index: number, offset: number): void {
     if (target < 0 || target >= spec.steps.length) {
         return;
     }
-    const activeIndex = stepIndexFromTab(activeBuilderTab);
+    const activeIndex = stepIndexFromTab(activeStage);
     if (activeIndex !== undefined) {
         if (activeIndex === index) {
-            activeBuilderTab = `step:${target}`;
+            activeStage = `step:${target}`;
         } else if (index < activeIndex && target >= activeIndex) {
-            activeBuilderTab = `step:${activeIndex - 1}`;
+            activeStage = `step:${activeIndex - 1}`;
         } else if (index > activeIndex && target <= activeIndex) {
-            activeBuilderTab = `step:${activeIndex + 1}`;
+            activeStage = `step:${activeIndex + 1}`;
         }
     }
     const [step] = spec.steps.splice(index, 1);
@@ -1564,14 +1981,14 @@ function moveStep(index: number, offset: number): void {
 }
 
 function deleteStep(index: number): void {
-    const activeIndex = stepIndexFromTab(activeBuilderTab);
+    const activeIndex = stepIndexFromTab(activeStage);
     spec.steps.splice(index, 1);
     if (activeIndex === index) {
-        activeBuilderTab = spec.steps.length
+        activeStage = spec.steps.length
             ? `step:${Math.min(index, spec.steps.length - 1)}`
             : 'source';
     } else if (activeIndex !== undefined && activeIndex > index) {
-        activeBuilderTab = `step:${activeIndex - 1}`;
+        activeStage = `step:${activeIndex - 1}`;
     }
     changed();
 }
@@ -1599,10 +2016,18 @@ function post(message: WebviewMessage): void {
 }
 
 function labelled(title: string, input: HTMLElement, path?: string): HTMLElement {
-    const wrapper = element('label', 'field');
-    const titleNode = element('span');
+    const isCheckbox = input instanceof HTMLInputElement && input.type === 'checkbox';
+    const wrapper = element('label', isCheckbox ? 'field check' : 'field');
+    const titleNode = element('span', 'field-label');
     titleNode.textContent = title;
-    wrapper.append(titleNode, input);
+    if (isCheckbox) {
+        wrapper.append(input, titleNode);
+    } else {
+        wrapper.append(titleNode, input);
+    }
+    if (path && issues.some(item => item.path === path)) {
+        input.classList.add('invalid');
+    }
     if (path) {
         wrapper.append(issueView(path));
     }
@@ -1639,7 +2064,8 @@ function selectInput(
     options: string[],
     value: string,
     onChange: (value: string) => void,
-    placeholder?: string
+    placeholder?: string,
+    labels: Record<string, string> = {}
 ): HTMLSelectElement {
     const select = element('select');
     if (placeholder) {
@@ -1651,7 +2077,7 @@ function selectInput(
     for (const optionValue of options) {
         const option = element('option');
         option.value = optionValue;
-        option.textContent = optionValue;
+        option.textContent = labels[optionValue] ?? optionValue;
         option.selected = value === optionValue;
         select.append(option);
     }
@@ -1659,18 +2085,28 @@ function selectInput(
     return select;
 }
 
-function button(title: string, action: () => void, disabled = false): HTMLButtonElement {
-    const control = element('button');
+type ButtonVariant = 'primary' | 'secondary' | 'ghost' | 'danger' | 'icon';
+
+function button(title: string, action: () => void, disabled = false, variant: ButtonVariant = 'secondary'): HTMLButtonElement {
+    const control = element('button', `button button-${variant}`);
+    control.type = 'button';
     control.textContent = title;
     control.disabled = disabled;
     control.addEventListener('click', action);
     return control;
 }
 
-function heading(title: string): HTMLElement {
-    const titleElement = element('h2');
-    titleElement.textContent = title;
-    return titleElement;
+function removeButton(label: string, action: () => void): HTMLButtonElement {
+    const control = button('✕', action, false, 'icon');
+    control.setAttribute('aria-label', label);
+    control.title = label;
+    return control;
+}
+
+function textSpan(text: string, className: string): HTMLSpanElement {
+    const span = element('span', className);
+    span.textContent = text;
+    return span;
 }
 
 function textBlock(text: string, className: string): HTMLElement {

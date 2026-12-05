@@ -104,6 +104,13 @@
       }
     },
     "menus": {
+      "commandPalette": [
+        { "command": "ApacheFlink.EditCluster", "when": "false" },
+        { "command": "ApacheFlink.RemoveCluster", "when": "false" },
+        { "command": "ApacheFlink.TestConnection", "when": "false" },
+        { "command": "ApacheFlink.UploadJar#sideBar", "when": "false" },
+        { "command": "ApacheFlink.CancelJob#sideBar", "when": "false" }
+      ],
       "editor/title": [
         {
           "command": "ApacheFlink.runSql",
@@ -158,17 +165,17 @@
         },
         {
           "command": "ApacheFlink.EditCluster",
-          "when": "view == ApacheFlinkView && viewItem == flinkCluster",
+          "when": "view == ApacheFlinkView && viewItem =~ /^flinkCluster/",
           "group": "inline"
         },
         {
           "command": "ApacheFlink.RemoveCluster",
-          "when": "view == ApacheFlinkView && viewItem == flinkCluster",
+          "when": "view == ApacheFlinkView && viewItem =~ /^flinkCluster/",
           "group": "inline"
         },
         {
           "command": "ApacheFlink.TestConnection",
-          "when": "view == ApacheFlinkView && viewItem == flinkCluster",
+          "when": "view == ApacheFlinkView && viewItem =~ /^flinkCluster/",
           "group": "inline"
         }
       ]

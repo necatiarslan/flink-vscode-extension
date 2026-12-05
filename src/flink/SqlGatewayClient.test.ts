@@ -221,6 +221,48 @@ test('cancels a running Flink job when truncating a streaming result', async () 
     assert.ok(!gatewayRequests.some(request => request.url.endsWith('/cancel')));
 });
 
+test('never cancels the job submitted by an INSERT because of the row limit', async () => {
+    const gatewayRequests: MockRequest[] = [];
+    const restRequests: MockRequest[] = [];
+    const jobId = 'b'.repeat(32);
+    const gateway = mockServer(gatewayRequests, request => {
+        if (request.url === '/v3/sessions') {
+            return { sessionHandle: 's' };
+        }
+        if (request.url === '/v3/sessions/s/statements') {
+            return { operationHandle: 'o' };
+        }
+        if (request.url?.endsWith('/status')) {
+            return { status: 'FINISHED' };
+        }
+        if (request.url?.includes('/result/0')) {
+            return {
+                jobID: jobId,
+                resultType: 'PAYLOAD',
+                nextResultUri: '/v3/sessions/s/operations/o/result/1?rowFormat=JSON',
+                results: { data: [{ kind: 'INSERT', fields: [jobId] }] }
+            };
+        }
+        if (request.url?.includes('/result/1')) {
+            return { jobID: jobId, resultType: 'EOS', results: { data: [] } };
+        }
+        return { status: 'CLOSED' };
+    });
+    const rest = mockServer(restRequests, () => ({ state: 'RUNNING' }));
+    const [gatewayPort, restPort] = await Promise.all([listen(gateway), listen(rest)]);
+    const client = new SqlGatewayClient(profile(gatewayPort, restPort));
+
+    const session = await client.openSession();
+    for (const maxRows of [0, 1]) {
+        const result = await client.runStatement(session, 'INSERT INTO sink SELECT 1', { maxRows });
+        assert.equal(result.status, 'FINISHED');
+        assert.equal(result.truncated, false);
+        assert.equal(result.jobID, jobId);
+    }
+    assert.deepEqual(restRequests, []);
+    assert.ok(!gatewayRequests.some(request => request.url.endsWith('/cancel')));
+});
+
 test('applies execution timeout locally and cancels without sending the unsupported option', async () => {
     const requests: MockRequest[] = [];
     const server = mockServer(requests, request => {
