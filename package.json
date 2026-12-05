@@ -2,7 +2,7 @@
   "name": "apache-flink-manager",
   "displayName": "Apache Flink Manager",
   "description": "Manage Apache Flink clusters from VS Code",
-  "version": "1.0.2",
+  "version": "1.0.3",
   "publisher": "NecatiARSLAN",
   "repository": {
     "type": "git",
@@ -105,11 +105,26 @@
     },
     "menus": {
       "commandPalette": [
-        { "command": "ApacheFlink.EditCluster", "when": "false" },
-        { "command": "ApacheFlink.RemoveCluster", "when": "false" },
-        { "command": "ApacheFlink.TestConnection", "when": "false" },
-        { "command": "ApacheFlink.UploadJar#sideBar", "when": "false" },
-        { "command": "ApacheFlink.CancelJob#sideBar", "when": "false" }
+        {
+          "command": "ApacheFlink.EditCluster",
+          "when": "false"
+        },
+        {
+          "command": "ApacheFlink.RemoveCluster",
+          "when": "false"
+        },
+        {
+          "command": "ApacheFlink.TestConnection",
+          "when": "false"
+        },
+        {
+          "command": "ApacheFlink.UploadJar#sideBar",
+          "when": "false"
+        },
+        {
+          "command": "ApacheFlink.CancelJob#sideBar",
+          "when": "false"
+        }
       ],
       "editor/title": [
         {
@@ -191,7 +206,7 @@
     },
     "views": {
       "ApacheFlink": [
-        { 
+        {
           "id": "ApacheFlinkView",
           "name": "Clusters",
           "icon": "media/flink-vscode-extension-activitybar.png"

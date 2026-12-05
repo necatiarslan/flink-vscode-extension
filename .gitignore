@@ -107,7 +107,6 @@ dist
 unpacked_vsix
 out/
 out-tools/
-vsix/
 tests/target/
 
 offline_license/*
