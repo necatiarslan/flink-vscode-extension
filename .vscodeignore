@@ -30,4 +30,4 @@ out/**/*.test.js
 justfile
 docker-compose.yml
 implementation_plan.md
-eslint.config.cjs
+eslint.config.cjsmedia/readme/**

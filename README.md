@@ -1,6 +1,6 @@
 # Apache Flink Manager for VS Code
 
-![Apache Flink cluster explorer and overview panel](media/readme/main-screen.png)
+<a href="media/readme/cluster-overview.png"><img src="media/readme/thumbs/cluster-overview.png" alt="Apache Flink cluster explorer and cluster overview panel" width="860"></a>
 
 Manage Apache Flink clusters directly from VS Code. Browse jobs, Task Managers, checkpoints, and JARs, inspect diagnostics in dedicated panels, and run cluster operations without leaving your editor.
 
@@ -52,6 +52,41 @@ Manage Apache Flink clusters directly from VS Code. Browse jobs, Task Managers, 
 - Preview the source or any step in a bounded temporary session, with row limits, cancellation,
   changelog inspection, and client-side final-state reduction
 - Infer editable source fields from a local JSON Lines or CSV sample; sample contents stay on the host
+
+## Screenshots
+
+Select a thumbnail to open the full-size screenshot.
+
+### Cluster and jobs
+
+<table>
+<tr><td align="center" width="50%"><a href="media/readme/cluster-overview.png"><img src="media/readme/thumbs/cluster-overview.png" alt="Cluster overview" width="420"></a><br><sub>Cluster overview</sub></td><td align="center" width="50%"><a href="media/readme/job-overview.png"><img src="media/readme/thumbs/job-overview.png" alt="Job overview" width="420"></a><br><sub>Job overview</sub></td></tr>
+<tr><td align="center" width="50%"><a href="media/readme/job-execution-plan.png"><img src="media/readme/thumbs/job-execution-plan.png" alt="Job execution plan" width="420"></a><br><sub>Job execution plan</sub></td></tr>
+</table>
+
+### Job Designer
+
+<table>
+<tr><td align="center" width="50%"><a href="media/readme/job-designer-source.png"><img src="media/readme/thumbs/job-designer-source.png" alt="Source settings" width="420"></a><br><sub>Source settings</sub></td><td align="center" width="50%"><a href="media/readme/job-designer-source-preview.png"><img src="media/readme/thumbs/job-designer-source-preview.png" alt="Source preview" width="420"></a><br><sub>Source preview</sub></td></tr>
+<tr><td align="center" width="50%"><a href="media/readme/job-designer-window-aggregate.png"><img src="media/readme/thumbs/job-designer-window-aggregate.png" alt="Window aggregate step" width="420"></a><br><sub>Window aggregate step</sub></td><td align="center" width="50%"><a href="media/readme/job-designer-top-n.png"><img src="media/readme/thumbs/job-designer-top-n.png" alt="Top-N step" width="420"></a><br><sub>Top-N step</sub></td></tr>
+<tr><td align="center" width="50%"><a href="media/readme/job-designer-sink.png"><img src="media/readme/thumbs/job-designer-sink.png" alt="Sink and output schema" width="420"></a><br><sub>Sink and output schema</sub></td><td align="center" width="50%"><a href="media/readme/job-designer-run-settings.png"><img src="media/readme/thumbs/job-designer-run-settings.png" alt="Run settings" width="420"></a><br><sub>Run settings</sub></td></tr>
+<tr><td align="center" width="50%"><a href="media/readme/job-designer-sql.png"><img src="media/readme/thumbs/job-designer-sql.png" alt="Generated SQL" width="420"></a><br><sub>Generated SQL</sub></td></tr>
+</table>
+
+### Task Managers
+
+<table>
+<tr><td align="center" width="50%"><a href="media/readme/taskmanager-details.png"><img src="media/readme/thumbs/taskmanager-details.png" alt="Task Manager details" width="420"></a><br><sub>Task Manager details</sub></td><td align="center" width="50%"><a href="media/readme/taskmanager-logs.png"><img src="media/readme/thumbs/taskmanager-logs.png" alt="Task Manager logs" width="420"></a><br><sub>Task Manager logs</sub></td></tr>
+<tr><td align="center" width="50%"><a href="media/readme/taskmanager-metrics.png"><img src="media/readme/thumbs/taskmanager-metrics.png" alt="Task Manager metrics chart" width="420"></a><br><sub>Task Manager metrics chart</sub></td><td align="center" width="50%"><a href="media/readme/taskmanager-thread-dump.png"><img src="media/readme/thumbs/taskmanager-thread-dump.png" alt="Task Manager thread dump" width="420"></a><br><sub>Task Manager thread dump</sub></td></tr>
+</table>
+
+### JobManager
+
+<table>
+<tr><td align="center" width="50%"><a href="media/readme/jobmanager-configuration.png"><img src="media/readme/thumbs/jobmanager-configuration.png" alt="JobManager configuration" width="420"></a><br><sub>JobManager configuration</sub></td><td align="center" width="50%"><a href="media/readme/jobmanager-environment.png"><img src="media/readme/thumbs/jobmanager-environment.png" alt="JobManager environment" width="420"></a><br><sub>JobManager environment</sub></td></tr>
+<tr><td align="center" width="50%"><a href="media/readme/jobmanager-logs.png"><img src="media/readme/thumbs/jobmanager-logs.png" alt="JobManager logs" width="420"></a><br><sub>JobManager logs</sub></td><td align="center" width="50%"><a href="media/readme/jobmanager-metrics.png"><img src="media/readme/thumbs/jobmanager-metrics.png" alt="JobManager metrics chart" width="420"></a><br><sub>JobManager metrics chart</sub></td></tr>
+<tr><td align="center" width="50%"><a href="media/readme/jobmanager-thread-dump.png"><img src="media/readme/thumbs/jobmanager-thread-dump.png" alt="JobManager thread dump" width="420"></a><br><sub>JobManager thread dump</sub></td></tr>
+</table>
 
 ## Getting Started
 
